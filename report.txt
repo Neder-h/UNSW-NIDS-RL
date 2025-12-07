@@ -1,0 +1,68 @@
+Methodologie Complete - Projet NIDS UNSW-NB15
+
+1. Introduction (Contexte & Objectif)
+- Probleme reel: Detection d'intrusions reseau (UNSW-NB15), classification multi-classes (10 categories + Normal).
+- Contexte metier: Minimiser les attaques tout en limitant les faux positifs (cout des alertes et risque de blocage de trafic legitime). Decisions potentielles: allow / block / flag.
+- Cible: attack_cat. Jeu fusionne: 257,673 flux, 43 colonnes brutes.
+- Objectif de performance: maximiser accuracy et F1 macro (equilibre classes rares). Resultats obtenus: RF ~82% acc / macro F1 ~0.55 ; MLP ~81% acc / macro F1 ~0.48.
+
+2. Preparation des Donnees (Preprocessing)
+- Sources: UNSW_NB15_training-set.csv (175,341) + UNSW_NB15_testing-set.csv (82,332) -> UNSW_NB15_full.csv (257,673 lignes, 43 colonnes).
+- Cible: attack_cat (10 classes). Variables: numeriques (volumes, compteurs, TTL, durees) et categorielle (proto, service, state).
+- Nettoyage: pas de pipeline explicite pour valeurs manquantes/duplicats/outliers (a verifier/documenter). Recommandation: controler NA/NaN, doublons, distributions et justifier les choix metier (suppression, winsorisation, imputations).
+- Encodage: OneHotEncoder(handle_unknown="ignore") sur proto/service/state ; LabelEncoder sur la cible.
+- Normalisation: StandardScaler sur numeriques ; conversion dense pour MLP.
+- Split: Stratifie 64%/16%/20% (train/val/test), seed=42, stratifie sur attack_cat.
+
+3. Feature Engineering
+- Realise: One-hot + scaling -> 195 features finales.
+- Importance (RF, top 20): sbytes, smean, ct_srv_src, service_dns, sttl, ct_srv_dst, ct_dst_src_ltm, sload, ct_dst_sport_ltm, ct_state_ttl, rate, ct_src_dport_ltm, dur, ct_dst_ltm, service_- , dbytes, dmean, sinpkt, dinpkt, dpkts. Lecture: volume sortant et compteurs de flux dominent ; sttl et services (DNS) comptent.
+- Non realise: nouvelles features metier, interactions/log-transform, selection (ANOVA/Chi2/RFE), SHAP. Recommande d'ajouter SHAP ou importances XGBoost pour interpretabilite fine.
+
+4. Choix et Justification des Modeles
+- Random Forest: 200 arbres, n_jobs=-1, random_state=42. Baseline robuste tabulaire, gere non-linearites et interactions, peu de tuning necessaire.
+- MLP (MultiClassNet PyTorch): 195 -> 256 -> 128 -> 64 -> 10, ReLU + dropout 0.3, CrossEntropyLoss, Adam lr=1e-3, batch=256, 15 epoques. Vise a capturer des interactions non-lineaires apres preprocessing homogenise.
+- (Optionnel) XGBoost / Logistic Regression non executes ici mais utiles pour reference lineaire et booster sur tabulaire.
+
+5. Resultats (Evaluation & Interpretation)
+- Metriques: accuracy, F1 macro/weighted, rapports par classe, matrice de confusion (reports/confusion_matrix.png, MLP).
+- Random Forest (test): accuracy ~0.82 ; macro F1 ~0.55 ; weighted F1 ~0.81. Fort sur Generic, Normal, Reconnaissance ; rappel faible sur Backdoor, Analysis, Worms.
+- MLP (test): accuracy ~0.81 ; macro F1 ~0.48 ; weighted F1 ~0.78. Meilleur rappel sur Exploits (~0.89) que RF, mais moins bon sur classes rares.
+- Classes difficiles: Backdoor (466), Analysis (535), Worms (35) en test -> desequilibre prononce.
+- Interpretation: importances RF montrent le poids des volumes sortants (sbytes/smean), compteurs ct_*, TTL (sttl), et service DNS ; suggere que des patterns de volume et de protocole dominent la detection.
+
+6. Conclusion & Limites
+- Solide sur classes majoritaires; faible rappel sur classes rares.
+- Limites donnees: pas de traitement explicite NA/duplicates/outliers ; pas de reequilibrage (class weights/SMOTE/focal non utilises).
+- Limites modele: tuning restreint (RF=200 arbres, MLP hyperparams par defaut) ; pas d'ajustement de seuils par classe ; pas de calibration probabiliste.
+- Limites ops: CPU-only ; pas de monitoring drift ni de plan de reentrainement periodique ; pas de couts FP/FN integres dans la boucle d'evaluation.
+
+7. Recommandations Metier
+- FP/alertes: ajuster seuils par classe ; introduire action "flag" avant blocage ; journaliser scores/decisions.
+- Classes rares: appliquer class weights/focal loss ; SMOTE/oversampling controle ; collecter plus d'exemples ; tuning cible sur ces classes.
+- Interpretation: completer avec SHAP et importances XGBoost ; documenter les signaux cle (volumes, ct_*, sttl, DNS).
+- Robustesse & deploy: cross-val ou repeated splits ; monitoring (taux d'alerte, drift features/classes) ; API d'inference (FastAPI/Flask) + logging + plan de reentrainement.
+- Gouvernance: definir les couts FP/FN et une politique de rollback ; tests en environnement de preprod avant blocage automatique.
+
+8. Deploiement (plan de mise en prod)
+- Packager les artefacts: preprocessor.joblib, label_encoder.joblib, best_nn.pt ou random_forest_baseline.joblib, et un service d'inference (FastAPI/Flask) chargeant le preprocess + modele au demarrage.
+- Exposer une API REST: route POST /predict qui valide le schema d'entree (43 colonnes brutes), applique preprocess, retourne prediction, probabilites, et action (allow/flag/block si seuils fournis).
+- Conteneuriser: Dockerfile base sur python:3.10-slim ; copier requirements.txt puis pip install -r requirements.txt ; copier artefacts et service ; CMD uvicorn app:app --host 0.0.0.0 --port 8000.
+- Configuration: variables d'env pour chemins des artefacts, seuils par classe eventuels, niveau de log, mode cpu/gpu. Assurer PYTHONPATH=src ou ajout explicite du chemin.
+- Observabilite: logs structures (requete, prediction, proba, seuil, latence) ; metriques Prometheus (latence, taux d'appel, taux d'erreur) ; tracing si disponible.
+- CI/CD: pipeline qui construit l'image, lance tests unitaires (charge modele, inference sur echantillon), scans de securite, deploiement preprod puis prod.
+- Monitoring et drift: surveiller distribution des features/classes, taux d'alerte, latences ; declencher retrain si derive > seuil (ex: PSI/KS sur features clefs).
+
+9. Manuel d'utilisation (operateur)
+- Lancer le service local: uvicorn app:app --host 0.0.0.0 --port 8000 apres installation de requirements.txt et presence des artefacts aux chemins configures.
+- Appeler l'API: POST /predict avec JSON contenant les 43 colonnes brutes (proto, service, state, sbytes, dbytes, ...). Reponse: classe predite, probabilites, action (allow/flag/block si configuree), horodatage.
+- Mode batch: scripts/evaluate_nn.py --input_csv chemin/vers/fichier.csv (ou script equivalent) pour produire predictions et metriques sur un lot.
+- Verification: consulter logs pour tracer decisions ; en cas d'erreur schema, corriger le JSON/CSV ; surveiller que les probabilites et latences restent dans les bornes attendues.
+- Securite: restreindre l'acces reseau/API, activer auth si expose, limiter taille des payloads, journaliser les appels, maintenir dependances a jour.
+
+Annexe A - Details supplementaires
+- Donnees: 257,673 lignes ; splits: 164,910 train / 41,228 val / 51,535 test ; cible attack_cat (10 classes).
+- Pretraitement: ColumnTransformer (numeriques: StandardScaler sur 39 colonnes ; categoriels: OneHotEncoder sur 3 colonnes) -> 195 features ; LabelEncoder cible.
+- Entrainement MLP: 15 epoques, batch 256, lr=1e-3, best val_loss ~0.4628 ; artefacts best_nn.pt, preprocessor.joblib, label_encoder.joblib.
+- Artefacts RF: random_forest_baseline.joblib (modele + preprocess + encoder + metriques).
+- Fichiers clefs: scripts/train_baselines.py, scripts/train_nn.py, scripts/evaluate_nn.py, scripts/train_rl.py (RL optionnel), src/unsw_nids/*, reports/confusion_matrix.png.
